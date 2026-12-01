@@ -503,7 +503,9 @@ install_from_yum_repo() {
     return 1
   fi
 
-  # gpgcheck=0: the packages aren't signed yet; the repo is served over HTTPS.
+  # gpgcheck=1: yum/dnf verifies each package against the Middleware key, which
+  # it imports from gpgkey on first use. repo_gpgcheck=0: the repo metadata
+  # isn't signed; the repo is served over HTTPS.
   # skip_if_unavailable=1: a broken or unreachable Middleware repo must not
   # break the host's other yum/dnf operations.
   # metadata_expire=300: new releases show up within five minutes.
@@ -513,17 +515,27 @@ install_from_yum_repo() {
     'name=Middleware Agent' \
     "baseurl=https://yum.middleware.io/\$basearch" \
     'enabled=1' \
-    'gpgcheck=0' \
+    'gpgcheck=1' \
     'repo_gpgcheck=0' \
+    'gpgkey=https://apt.middleware.io/gpg-keys/mw-agent-apt-public.key' \
     'skip_if_unavailable=1' \
     'metadata_expire=300' | sudo tee /etc/yum.repos.d/middleware.repo > /dev/null; then
     return 1
   fi
 
+  # Packages are signed from 2.0.3 on ("2.0.3~" sorts below every 2.0.3 build).
+  # An older pinned version skips the check for this install only; the repo
+  # keeps gpgcheck=1, so later updates are still verified.
+  local gpg_opts=()
+  if version_lt "${MW_VERSION#v}" "2.0.3~"; then
+    log_warn "Middleware Agent ${MW_VERSION} packages are not signed; installing it without a signature check."
+    gpg_opts=(--nogpgcheck)
+  fi
+
   # Only the Middleware repo: mw-agent has no dependencies, and the host's
   # other repos then can't slow down or break the install.
   log_info "Installing Middleware Agent ${MW_VERSION} from the Middleware yum repository..."
-  run_rpm_cmd_with_retry "$pkg_manager" install -y --disablerepo='*' --enablerepo=middleware "mw-agent-${MW_VERSION#v}"
+  run_rpm_cmd_with_retry "$pkg_manager" install -y "${gpg_opts[@]}" --disablerepo='*' --enablerepo=middleware "mw-agent-${MW_VERSION#v}"
 }
 
 # Remove mw-agent if present
@@ -545,6 +557,24 @@ else
   log_info "Downloading ${RPM_FILE} from yum.middleware.io..."
   curl -L -q -s -o "$RPM_FILE" yum.middleware.io/"$MW_DETECTED_ARCH"/Packages/"$RPM_FILE" $skip_certificate_check
   log_ok "Downloaded ${RPM_FILE}."
+
+  # rpm -U doesn't require a signature, so check it here. Release 1 packages
+  # are signed from 2.0.4 on (2.0.3 was signed as release 2).
+  if version_lt "${MW_VERSION#v}" "2.0.4~"; then
+    log_warn "${RPM_FILE} is not signed; installing it without a signature check."
+  else
+    log_info "Verifying the signature of ${RPM_FILE}..."
+    # rpm --checksig fails on a bad signature or a missing key; the grep makes
+    # sure a signature was checked at all ("rsa" on rpm 4.11, "signatures OK"
+    # on 4.14 and later).
+    if ! run_cmd rpm --import https://apt.middleware.io/gpg-keys/mw-agent-apt-public.key ||
+      ! checksig=$(rpm --checksig "$RPM_FILE") ||
+      ! grep -qiE 'signatures OK|rsa|dsa|pgp' <<<"$checksig"; then
+      log_error "The signature of ${RPM_FILE} could not be verified with the Middleware key. Nothing was installed."
+      exit 1
+    fi
+    log_ok "Signature verified."
+  fi
 
   log_info "Installing Middleware Agent (${RPM_FILE})..."
   if ! run_rpm_cmd_with_retry rpm -U "$RPM_FILE"; then
