@@ -644,6 +644,70 @@ else
 fi
 
 # -------------------------------------------------------
+# Middleware OTel extensions for Node.js
+#
+# Installs @middleware.io/otel-extensions next to the injector's Node.js
+# agent. When it is present, mw-agent points Node.js services at its
+# register, a drop-in for the upstream auto-instrumentations-node register
+# that also records exception.stack_details (source code around each stack
+# frame) and vcs.* attributes. It has no runtime dependencies of its own and
+# uses the injector's @opentelemetry/sdk-node.
+#
+# Best-effort: on any failure services keep the upstream register.
+# Opt out with MW_ENABLE_NODE_OTEL_EXTENSIONS=false. To pin another version,
+# set both MW_NODE_OTEL_EXTENSIONS_VERSION and MW_NODE_OTEL_EXTENSIONS_SHA512
+# (the tarball's SHA-512, hex).
+# -------------------------------------------------------
+MW_NODE_OTEL_EXTENSIONS_DEFAULT_VERSION="0.6.0"
+MW_NODE_OTEL_EXTENSIONS_DEFAULT_SHA512="01391930ccf4ae009957e206c13dcc7bfd819dd03c8cac601979eb2025e579e367c5b17a886d56cb55b3e22617c8259143ee31b19541614732f298f1b66166f9"
+OTEL_NODEJS_AGENT_DIR="/usr/lib/opentelemetry/nodejs"
+if [ "${MW_ENABLE_NODE_OTEL_EXTENSIONS:-true}" = true ] && [ "${MW_ENABLE_INJECTOR}" = true ] && [ -d "${OTEL_NODEJS_AGENT_DIR}/node_modules/@opentelemetry/sdk-node" ]; then
+  if ! (
+    version="${MW_NODE_OTEL_EXTENSIONS_VERSION:-$MW_NODE_OTEL_EXTENSIONS_DEFAULT_VERSION}"
+    sha512="${MW_NODE_OTEL_EXTENSIONS_SHA512:-}"
+    if [ -z "$sha512" ]; then
+      if [ "$version" != "$MW_NODE_OTEL_EXTENSIONS_DEFAULT_VERSION" ]; then
+        log_error "MW_NODE_OTEL_EXTENSIONS_VERSION=${version} needs MW_NODE_OTEL_EXTENSIONS_SHA512 as well."
+        exit 1
+      fi
+      sha512="$MW_NODE_OTEL_EXTENSIONS_DEFAULT_SHA512"
+    fi
+
+    url="https://registry.npmjs.org/@middleware.io/otel-extensions/-/otel-extensions-${version}.tgz"
+    dest="${OTEL_NODEJS_AGENT_DIR}/node_modules/@middleware.io/otel-extensions"
+    tmp=$(mktemp -d) || exit 1
+    trap 'rm -rf "$tmp"' EXIT
+
+    log_info "Installing @middleware.io/otel-extensions ${version} for Node.js..."
+    if ! curl -fsSL -o "$tmp/otel-extensions.tgz" "$url"; then
+      log_error "Failed to download ${url}"
+      exit 1
+    fi
+    actual=$(sha512sum "$tmp/otel-extensions.tgz" | cut -d' ' -f1) || exit 1
+    if [ "$actual" != "$sha512" ]; then
+      log_error "Checksum mismatch for ${url}"
+      exit 1
+    fi
+    tar -xzf "$tmp/otel-extensions.tgz" -C "$tmp" || exit 1
+    if [ ! -f "$tmp/package/build/register.js" ]; then
+      log_error "build/register.js not found in ${url}"
+      exit 1
+    fi
+
+    sudo mkdir -p "$(dirname "$dest")" &&
+      sudo rm -rf "${dest}.new" &&
+      sudo cp -R "$tmp/package" "${dest}.new" &&
+      sudo chown -R root:root "${dest}.new" &&
+      sudo chmod -R u=rwX,go=rX "${dest}.new" &&
+      sudo rm -rf "$dest" &&
+      sudo mv "${dest}.new" "$dest" || exit 1
+    log_ok "@middleware.io/otel-extensions ${version} installed at ${dest}."
+  ); then
+    log_warn "@middleware.io/otel-extensions was not installed; Node.js services use the upstream OpenTelemetry register."
+  fi
+fi
+
+# -------------------------------------------------------
 # OBI Agent Installation
 # -------------------------------------------------------
 if [ "${MW_OBI_EMBEDDED}" = true ]; then
