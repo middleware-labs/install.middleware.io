@@ -664,12 +664,22 @@ try {
 
         # Pools instrumented by an earlier run keep their settings, but must
         # point at this install folder if it moved.
-        $pathVars = "OTEL_DOTNET_AUTO_INSTALL_DIR", "OTEL_DOTNET_AUTO_HOME", "COR_PROFILER_PATH", "COR_PROFILER_PATH_32", "COR_PROFILER_PATH_64"
+        # CORECLR_* is not set by this script, but a pool configured by hand may use it.
+        $pathVars = [ordered]@{
+            "OTEL_DOTNET_AUTO_INSTALL_DIR" = $baseEnvs["OTEL_DOTNET_AUTO_INSTALL_DIR"]
+            "OTEL_DOTNET_AUTO_HOME"        = $baseEnvs["OTEL_DOTNET_AUTO_HOME"]
+            "COR_PROFILER_PATH"            = $baseEnvs["COR_PROFILER_PATH"]
+            "COR_PROFILER_PATH_32"         = $baseEnvs["COR_PROFILER_PATH_32"]
+            "COR_PROFILER_PATH_64"         = $baseEnvs["COR_PROFILER_PATH_64"]
+            "CORECLR_PROFILER_PATH"        = $baseEnvs["COR_PROFILER_PATH"]
+            "CORECLR_PROFILER_PATH_32"     = $baseEnvs["COR_PROFILER_PATH_32"]
+            "CORECLR_PROFILER_PATH_64"     = $baseEnvs["COR_PROFILER_PATH_64"]
+        }
         foreach ($pool in $otherInstrumented) {
             $current = Get-AppPoolEnvVars $pool
             $updates = [ordered]@{}
-            foreach ($name in $pathVars) {
-                if ($current.Contains($name) -and $current[$name] -ne $baseEnvs[$name]) { $updates[$name] = $baseEnvs[$name] }
+            foreach ($name in $pathVars.Keys) {
+                if ($current.Contains($name) -and $current[$name] -ne $pathVars[$name]) { $updates[$name] = $pathVars[$name] }
             }
             if ($updates.Count -gt 0) {
                 Write-Host "`nApp Pool: $pool (already instrumented; updating paths to $InstallDir)" -ForegroundColor Cyan
