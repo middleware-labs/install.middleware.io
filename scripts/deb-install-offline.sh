@@ -411,6 +411,19 @@ if [ -n "${MW_HTTPS_PROXY}" ]; then
   done
   sudo systemctl daemon-reload
   log_ok "Proxy ${MW_HTTPS_PROXY} configured for ${MW_AGENT_SERVICE} (NO_PROXY=${MW_NO_PROXY})."
+else
+  # Re-running without MW_HTTPS_PROXY removes a proxy set by an earlier run.
+  removed_proxy=false
+  for dir in "${PROXY_DROPIN_DIR_AGENT}" "${PROXY_DROPIN_DIR_OPAMP}"; do
+    if sudo test -f "$dir/proxy.conf"; then
+      sudo rm -f "$dir/proxy.conf"
+      removed_proxy=true
+    fi
+  done
+  if [ "${removed_proxy}" = true ]; then
+    sudo systemctl daemon-reload
+    log_info "Removed the proxy set by an earlier install (MW_HTTPS_PROXY is not set)."
+  fi
 fi
 
 # ─── Install ──────────────────────────────────────────────────────────────────
@@ -441,7 +454,7 @@ sudo systemctl daemon-reload
 AGENT_CONFIG=/etc/mw-agent/agent-config.yaml
 OTEL_CONFIG=/etc/mw-agent/otel-config.yaml
 OTEL_FALLBACK=/etc/mw-agent/otel-fallback.yaml
-if [ "${MW_REMOTE_MANAGEMENT}" != true ] && [ -f "${AGENT_CONFIG}" ]; then
+if [ "${MW_REMOTE_MANAGEMENT}" != true ] && sudo test -f "${AGENT_CONFIG}"; then
   if sudo grep -q "^fetch-account-otel-config:" "${AGENT_CONFIG}"; then
     sudo sed -i "s|^fetch-account-otel-config:.*|fetch-account-otel-config: ${MW_FETCH_ACCOUNT_OTEL_CONFIG}|" "${AGENT_CONFIG}"
   else

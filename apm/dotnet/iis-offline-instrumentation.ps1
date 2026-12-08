@@ -108,17 +108,24 @@ $TrackedAssemblies = @(
     "System.Diagnostics.DiagnosticSource"
 )
 
-# Machine-level variables left behind by earlier installs; any of them would
-# instrument every .NET process on the box, not just the chosen pools.
-$MachineVarsToClear = @(
+$OtelProfilerClsid = "{918728DD-259F-4A6A-AC2B-B85E1B658318}"
+
+# Machine-level OpenTelemetry settings left behind by earlier installs; any of
+# them would apply to every .NET process on the box, not just the chosen pools.
+$MachineOtelVars = @(
     "OTEL_DOTNET_AUTO_INSTRUMENTATION_ENABLED", "OTEL_DOTNET_AUTO_LOG_DIRECTORY", "OTEL_DOTNET_AUTO_LOG_LEVEL",
     "OTEL_DOTNET_AUTO_TRACES_ENABLED", "OTEL_DOTNET_AUTO_METRICS_ENABLED", "OTEL_DOTNET_AUTO_LOGS_ENABLED",
     "OTEL_DOTNET_AUTO_NETFX_RUNTIME", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL",
-    "OTEL_EXPORTER_OTLP_HEADERS",
-    "COR_ENABLE_PROFILING", "COR_PROFILER", "COR_PROFILER_PATH", "COR_PROFILER_PATH_32", "COR_PROFILER_PATH_64",
-    "CORECLR_ENABLE_PROFILING", "CORECLR_PROFILER", "CORECLR_PROFILER_PATH", "CORECLR_PROFILER_PATH_32",
-    "CORECLR_PROFILER_PATH_64", "DOTNET_STARTUP_HOOKS"
+    "OTEL_EXPORTER_OTLP_HEADERS"
 )
+# Machine-level profiler variables, keyed by the variable that names the
+# profiler. A group is cleared only when it is OpenTelemetry's profiler (or no
+# profiler is named), so another vendor's .NET agent keeps working.
+$MachineProfilerVars = [ordered]@{
+    "COR_PROFILER"     = @("COR_ENABLE_PROFILING", "COR_PROFILER", "COR_PROFILER_PATH", "COR_PROFILER_PATH_32", "COR_PROFILER_PATH_64")
+    "CORECLR_PROFILER" = @("CORECLR_ENABLE_PROFILING", "CORECLR_PROFILER", "CORECLR_PROFILER_PATH", "CORECLR_PROFILER_PATH_32", "CORECLR_PROFILER_PATH_64")
+}
+$MachineVarsToClear = @($MachineOtelVars) + @($MachineProfilerVars.Values | ForEach-Object { $_ }) + "DOTNET_STARTUP_HOOKS"
 
 # Pool-level variables this script owns (set on install, removed on uninstall).
 $PoolVarNames = @(
@@ -150,17 +157,24 @@ function Get-NetFxGacFolder([int]$Release) {
     return $null
 }
 
-function Get-AppPoolEnvVarNames([string]$AppPoolName) {
+# Name -> value of the App Pool's environment variables.
+function Get-AppPoolEnvVars([string]$AppPoolName) {
+    $vars = [ordered]@{}
     try {
         $configXml = (& $AppCmd list apppool "$AppPoolName" /config 2>$null) -join "`n"
-        if (-not $configXml) { return @() }
+        if (-not $configXml) { return $vars }
         $node = ([xml]$configXml).add.environmentVariables
-        if (-not $node) { return @() }
-        return @($node.add | ForEach-Object { $_.name } | Where-Object { $_ })
+        if (-not $node) { return $vars }
+        foreach ($e in @($node.add)) { if ($e.name) { $vars[$e.name] = $e.value } }
     } catch {
         Write-Host "  Could not read environment variables of ${AppPoolName}: $($_.Exception.Message)" -ForegroundColor Yellow
-        return @()
     }
+    return $vars
+}
+
+function Test-PoolHasOtelProfiler([string]$AppPoolName) {
+    $vars = Get-AppPoolEnvVars $AppPoolName
+    return ($vars["COR_PROFILER"] -eq $OtelProfilerClsid) -or ($vars["CORECLR_PROFILER"] -eq $OtelProfilerClsid)
 }
 
 function Get-AppPoolPhysicalPaths([string]$AppPoolName) {
@@ -360,13 +374,59 @@ function Get-ExtractedOtelVersion([string]$Dir) {
     return $null
 }
 
-function Remove-PoolVars([string]$AppPoolName, [string[]]$Names) {
-    $current = Get-AppPoolEnvVarNames $AppPoolName
-    foreach ($name in $Names) {
-        if ($current -contains $name) {
-            Write-Host "  Unsetting $name"
-            & $AppCmd set apppool "/apppool.name:$AppPoolName" "/-environmentVariables.[name='$name']" | Out-Null
+# Removes the named variables from an App Pool and sets new ones in a single
+# configuration commit, so a pool is never left half-configured. The values do
+# not pass through a command line: quotes in a pool name or API key are safe,
+# and the key is not visible in the process list.
+function Set-PoolVars([string]$AppPoolName, [string[]]$RemoveNames, $SetVars) {
+    if (-not ("Microsoft.Web.Administration.ServerManager" -as [type])) {
+        Add-Type -Path (Join-Path $env:SystemRoot "System32\inetsrv\Microsoft.Web.Administration.dll")
+    }
+    $sm = New-Object Microsoft.Web.Administration.ServerManager
+    try {
+        $poolElement = $sm.ApplicationPools[$AppPoolName]
+        if (-not $poolElement) { throw "App Pool '$AppPoolName' not found." }
+        $collection = $poolElement.GetCollection("environmentVariables")
+        foreach ($element in @($collection | Where-Object { $RemoveNames -contains $_["name"] })) {
+            Write-Host "  Unsetting $($element["name"])"
+            $collection.Remove($element)
         }
+        if ($SetVars) {
+            foreach ($name in $SetVars.Keys) {
+                $value = [string]$SetVars[$name]
+                $shown = if ($name -eq "OTEL_EXPORTER_OTLP_HEADERS") { "Authorization=****" } else { $value }
+                Write-Host "  Setting $name = $shown"
+                $element = $collection.CreateElement("add")
+                $element["name"] = $name
+                $element["value"] = $value
+                [void]$collection.Add($element)
+            }
+        }
+        $sm.CommitChanges()
+    } finally {
+        $sm.Dispose()
+    }
+}
+
+function Remove-PoolVars([string]$AppPoolName, [string[]]$Names) { Set-PoolVars $AppPoolName $Names $null }
+
+# Clears the machine-level OpenTelemetry settings. Profiler variables are
+# cleared only when they are OpenTelemetry's (see $MachineProfilerVars).
+function Clear-OtelMachineVars {
+    foreach ($var in $MachineOtelVars) { [Environment]::SetEnvironmentVariable($var, $null, "Machine") }
+    foreach ($key in $MachineProfilerVars.Keys) {
+        $clsid = [Environment]::GetEnvironmentVariable($key, "Machine")
+        if (-not $clsid -or $clsid -eq $OtelProfilerClsid) {
+            foreach ($var in $MachineProfilerVars[$key]) { [Environment]::SetEnvironmentVariable($var, $null, "Machine") }
+        } else {
+            Write-Host "Keeping the machine-wide ${key}=${clsid}: it is not the OpenTelemetry profiler." -ForegroundColor Yellow
+        }
+    }
+    $hooks = [Environment]::GetEnvironmentVariable("DOTNET_STARTUP_HOOKS", "Machine")
+    if ($hooks -match "OpenTelemetry") {
+        [Environment]::SetEnvironmentVariable("DOTNET_STARTUP_HOOKS", $null, "Machine")
+    } elseif ($hooks) {
+        Write-Host "Keeping the machine-wide DOTNET_STARTUP_HOOKS=${hooks}: it is not OpenTelemetry's." -ForegroundColor Yellow
     }
 }
 
@@ -419,7 +479,7 @@ if ($Uninstall) {
         }
 
         $otherPools = @($allPools | Where-Object { $SelectedAppPools -notcontains $_ } |
-            Where-Object { (Get-AppPoolEnvVarNames $_) -contains "COR_PROFILER" })
+            Where-Object { Test-PoolHasOtelProfiler $_ })
         if ($otherPools.Count -gt 0) {
             Write-Host "`nStill instrumented: $($otherPools -join ', '). Keeping OpenTelemetry installed." -ForegroundColor Yellow
         } else {
@@ -431,7 +491,7 @@ if ($Uninstall) {
                 Remove-Item -LiteralPath $dir -Recurse -Force
             }
             [Environment]::SetEnvironmentVariable("OTEL_DOTNET_AUTO_INSTALL_DIR", $null, "Machine")
-            foreach ($var in $MachineVarsToClear) { [Environment]::SetEnvironmentVariable($var, $null, "Machine") }
+            Clear-OtelMachineVars
         }
     } finally {
         Start-Iis
@@ -444,10 +504,17 @@ if ($Uninstall) {
 # Compatibility detection
 # =============================================================================
 Write-Step "CHECKING APPLICATIONS"
+# Installing replaces OpenTelemetry machine-wide, so pools instrumented by an
+# earlier run load the new version too. Check their applications as well.
+$otherInstrumented = @($allPools | Where-Object { $SelectedAppPools -notcontains $_ } |
+    Where-Object { Test-PoolHasOtelProfiler $_ })
+if ($otherInstrumented.Count -gt 0) {
+    Write-Host "Already instrumented, and will load the new version too: $($otherInstrumented -join ', '). Checking them as well." -ForegroundColor Cyan
+}
 $ceiling = $null
 $pathsInspected = 0
 $script:configParseFailures = @()
-foreach ($pool in $SelectedAppPools) {
+foreach ($pool in @($SelectedAppPools) + $otherInstrumented) {
     $info = Get-AppPoolInfo $pool
     $runtimeLabel = if ($info.Runtime) { $info.Runtime } else { "No Managed Code" }
     Write-Host ("  {0}: runtime={1}, pipeline={2}, 32-bit={3}" -f $pool, $runtimeLabel, $info.Pipeline, $info.Is32Bit)
@@ -534,7 +601,7 @@ try {
         }
     } else {
         if (-not $baseline.Exact) { Write-Host "  (No exact baseline for $zipVersion; compared using $($baseline.From).)" -ForegroundColor DarkGray }
-        Write-Host "Compatible with the selected applications." -ForegroundColor Green
+        Write-Host "Compatible with the applications checked above." -ForegroundColor Green
     }
 
     # =========================================================================
@@ -543,7 +610,7 @@ try {
     Write-Step "INSTALLING OPENTELEMETRY $zipVersion"
     Stop-Iis
     try {
-        foreach ($var in $MachineVarsToClear) { [Environment]::SetEnvironmentVariable($var, $null, "Machine") }
+        Clear-OtelMachineVars
 
         $previousDir = [Environment]::GetEnvironmentVariable("OTEL_DOTNET_AUTO_INSTALL_DIR", "Machine")
         foreach ($old in @($previousDir, $InstallDir) | Where-Object { $_ } | Sort-Object -Unique) {
@@ -590,17 +657,23 @@ try {
         Write-Step "CONFIGURING APP POOLS"
         foreach ($pool in $SelectedAppPools) {
             Write-Host "`nApp Pool: $pool" -ForegroundColor Cyan
-            Remove-PoolVars $pool $PoolVarNames
-
             $envs = [ordered]@{ "OTEL_SERVICE_NAME" = $pool }
             foreach ($k in $baseEnvs.Keys) { $envs[$k] = $baseEnvs[$k] }
+            Set-PoolVars $pool $PoolVarNames $envs
+        }
 
-            foreach ($name in $envs.Keys) {
-                $value = $envs[$name]
-                $shown = if ($name -eq "OTEL_EXPORTER_OTLP_HEADERS") { "Authorization=****" } else { $value }
-                Write-Host "  Setting $name = $shown"
-                $out = & $AppCmd set apppool "/apppool.name:$pool" "/+environmentVariables.[name='$name',value='$value']" 2>&1
-                if ($LASTEXITCODE -ne 0) { throw "appcmd failed setting $name on ${pool}: $out" }
+        # Pools instrumented by an earlier run keep their settings, but must
+        # point at this install folder if it moved.
+        $pathVars = "OTEL_DOTNET_AUTO_INSTALL_DIR", "OTEL_DOTNET_AUTO_HOME", "COR_PROFILER_PATH", "COR_PROFILER_PATH_32", "COR_PROFILER_PATH_64"
+        foreach ($pool in $otherInstrumented) {
+            $current = Get-AppPoolEnvVars $pool
+            $updates = [ordered]@{}
+            foreach ($name in $pathVars) {
+                if ($current.Contains($name) -and $current[$name] -ne $baseEnvs[$name]) { $updates[$name] = $baseEnvs[$name] }
+            }
+            if ($updates.Count -gt 0) {
+                Write-Host "`nApp Pool: $pool (already instrumented; updating paths to $InstallDir)" -ForegroundColor Cyan
+                Set-PoolVars $pool @($updates.Keys) $updates
             }
         }
     } finally {
