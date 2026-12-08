@@ -59,7 +59,12 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-RPM_FILE="${1:-$(ls -1 mw-agent-*.rpm 2>/dev/null | head -n 1 || true)}"
+RPM_FILE="${1:-}"
+if [ -z "${RPM_FILE}" ]; then
+  for f in mw-agent-*.rpm; do
+    if [ -f "$f" ]; then RPM_FILE="$f"; break; fi
+  done
+fi
 if [ -z "${RPM_FILE}" ] || [ ! -f "${RPM_FILE}" ]; then
   echo "[ERROR] mw-agent RPM not found. Pass its path as the first argument." >&2
   exit 1
@@ -159,6 +164,8 @@ if [ "${MW_AUTO_START}" = true ]; then
   done
 fi
 
+# $PATH must be written to .bashrc literally, so single quotes are intended.
+# shellcheck disable=SC2016
 grep -q "/opt/mw-agent/bin" /root/.bashrc 2>/dev/null || echo 'export PATH=/opt/mw-agent/bin:$PATH' >> /root/.bashrc
 
 echo ""
