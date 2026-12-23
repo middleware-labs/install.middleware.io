@@ -717,7 +717,7 @@ foreach ($pool in @($SelectedAppPools) + $otherInstrumented) {
         Write-Host "    The pool loads .NET Framework ($($info.Runtime)) but hosts ASP.NET Core only: No Managed Code is the usual setting. Instrumentation works either way." -ForegroundColor DarkGray
     }
     if ($kinds.Unsupported -and $kinds.NetCore) {
-        Write-Host "    The pool also hosts supported ASP.NET Core apps, so its out-of-process apps all get the ASP.NET Core variables, the unsupported one included. Move that app to its own App Pool." -ForegroundColor Yellow
+        Write-Host "    The pool also hosts supported ASP.NET Core apps, so the whole pool gets the ASP.NET Core variables: the unsupported app gets them too, in w3wp if it is in-process or in its own process if it is out-of-process. Move that app to its own App Pool." -ForegroundColor Yellow
     }
     if ($kinds.Paths -gt 0 -and -not $kinds.NetCore -and -not $kinds.NetFx -and -not $kinds.Unsupported) {
         Write-Host "    No .NET application found: a static site has no server code to trace. For a browser app (Angular, React, ...), use Middleware Real User Monitoring." -ForegroundColor Yellow
@@ -753,6 +753,19 @@ if ($recommended) {
 
 if ($hasNetFxApps -and -not $fxFolder) {
     $msg = ".NET Framework 4.6.2 or newer is required for the .NET Framework apps (registry Release=$release). Install .NET Framework 4.8 first."
+    if ($DetectOnly) { Write-Host $msg -ForegroundColor Red } else { throw $msg }
+}
+
+# Pools that get variables. One hosting only ASP.NET Core apps on .NET older
+# than 6 is skipped; if that leaves none, stop before IIS is touched.
+$poolsToConfigure = @($SelectedAppPools | Where-Object {
+    $k = $PoolKinds[$_]; -not ($k.Unsupported -and -not $k.NetCore -and -not $k.NetFx) })
+$skippedPools = @($SelectedAppPools | Where-Object { $poolsToConfigure -notcontains $_ })
+if ($skippedPools.Count -gt 0) {
+    Write-Host "Not instrumented (only ASP.NET Core apps on .NET older than 6): $($skippedPools -join ', ')" -ForegroundColor Yellow
+}
+if ($poolsToConfigure.Count -eq 0) {
+    $msg = "None of the selected App Pools can be instrumented: they host only ASP.NET Core apps on .NET older than 6."
     if ($DetectOnly) { Write-Host $msg -ForegroundColor Red } else { throw $msg }
 }
 
@@ -809,7 +822,7 @@ try {
         if ($SkipCompatibilityCheck) {
             Write-Host "WARNING: $msg (continuing: -SkipCompatibilityCheck)" -ForegroundColor Red
         } else {
-            throw "$msg Download $recommended instead: $($ReleaseUrlTemplate -f $recommended)"
+            throw "$msg$useHint"
         }
     } else {
         if (-not $baseline.Exact) { Write-Host "  (No exact baseline for $zipVersion; compared using $($baseline.From).)" -ForegroundColor DarkGray }
@@ -826,11 +839,10 @@ try {
         }
         if ($missing.Count -gt 0) {
             $msg = "$zipVersion instruments $(($archiveMajors | ForEach-Object { ".NET $_" }) -join ', ') only, but ASP.NET Core apps here run on $(($missing | ForEach-Object { ".NET $_" }) -join ', '). Those apps would send no traces."
-            $hint = if ($recommended) { " Download $recommended instead: $($ReleaseUrlTemplate -f $recommended)" } else { "" }
             if ($SkipCompatibilityCheck) {
                 Write-Host "WARNING: $msg (continuing: -SkipCompatibilityCheck)" -ForegroundColor Red
             } else {
-                throw "$msg$hint"
+                throw "$msg$useHint"
             }
         } else {
             Write-Host "Supports the ASP.NET Core runtimes checked above ($(($archiveMajors | ForEach-Object { ".NET $_" }) -join ', '))." -ForegroundColor Green
@@ -917,12 +929,8 @@ try {
 
         Write-Step "CONFIGURING APP POOLS"
         $configuredPools = @()
-        foreach ($pool in $SelectedAppPools) {
+        foreach ($pool in $poolsToConfigure) {
             $kinds = $PoolKinds[$pool]
-            if ($kinds.Unsupported -and -not $kinds.NetCore -and -not $kinds.NetFx) {
-                Write-Host "`nApp Pool: $pool skipped: it hosts only ASP.NET Core apps on .NET older than 6, which cannot be instrumented." -ForegroundColor Yellow
-                continue
-            }
             # A pool whose apps could not be classified gets the .NET Framework
             # variables, as before; ASP.NET Core apps get theirs in addition.
             $useNetFx = $kinds.NetFx -or -not $kinds.NetCore
