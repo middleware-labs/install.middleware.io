@@ -672,7 +672,8 @@ $PoolKinds = @{}
 $script:configParseFailures = @()
 foreach ($pool in @($SelectedAppPools) + $otherInstrumented) {
     $info = Get-AppPoolInfo $pool
-    $kinds = [pscustomobject]@{ NetFx = $false; NetCore = $false; Paths = 0 }
+    # Unsupported: ASP.NET Core apps on .NET older than 6, which are left alone.
+    $kinds = [pscustomobject]@{ NetFx = $false; NetCore = $false; Unsupported = $false; Paths = 0 }
     $PoolKinds[$pool] = $kinds
     $runtimeLabel = if ($info.Runtime) { $info.Runtime } else { "No Managed Code" }
     Write-Host ("  {0}: runtime={1}, pipeline={2}, 32-bit={3}" -f $pool, $runtimeLabel, $info.Pipeline, $info.Is32Bit)
@@ -681,16 +682,20 @@ foreach ($pool in @($SelectedAppPools) + $otherInstrumented) {
         $kinds.Paths++
         $app = Get-AppKind $path
         if ($app.Kind -eq "NetCore") {
-            $kinds.NetCore = $true
             $target = if ($app.Tfm) { $app.Tfm } else { "target unknown" }
             $hosting = if ($app.Hosting) { ", $($app.Hosting)" } else { "" }
             Write-Host "    $path  [ASP.NET Core, $target$hosting]"
             if (-not $app.Major) {
+                $kinds.NetCore = $true
                 Write-Host "      No *.runtimeconfig.json found, so its .NET version is unknown. Make sure the release you install supports it." -ForegroundColor Yellow
             } elseif ($app.Major -lt 6) {
-                Write-Host "      $($app.Tfm) is not supported by the OpenTelemetry releases this script installs (.NET 6 or newer)." -ForegroundColor Red
-                $netCoreMajors += $app.Major
+                # Left out of the release choice, so it does not block the other
+                # apps; its pool gets no ASP.NET Core variables (the startup hook
+                # is built for .NET 6+ and could stop the app from starting).
+                $kinds.Unsupported = $true
+                Write-Host "      $($app.Tfm) is not supported by the OpenTelemetry releases this script installs (.NET 6 or newer). It will not be instrumented." -ForegroundColor Red
             } else {
+                $kinds.NetCore = $true
                 $netCoreMajors += $app.Major
             }
         } elseif ($app.Kind -eq "NetFx") {
@@ -711,7 +716,10 @@ foreach ($pool in @($SelectedAppPools) + $otherInstrumented) {
     if ($kinds.NetCore -and -not $kinds.NetFx -and $info.Runtime) {
         Write-Host "    The pool loads .NET Framework ($($info.Runtime)) but hosts ASP.NET Core only: No Managed Code is the usual setting. Instrumentation works either way." -ForegroundColor DarkGray
     }
-    if ($kinds.Paths -gt 0 -and -not $kinds.NetCore -and -not $kinds.NetFx) {
+    if ($kinds.Unsupported -and $kinds.NetCore) {
+        Write-Host "    The pool also hosts supported ASP.NET Core apps, so its out-of-process apps all get the ASP.NET Core variables, the unsupported one included. Move that app to its own App Pool." -ForegroundColor Yellow
+    }
+    if ($kinds.Paths -gt 0 -and -not $kinds.NetCore -and -not $kinds.NetFx -and -not $kinds.Unsupported) {
         Write-Host "    No .NET application found: a static site has no server code to trace. For a browser app (Angular, React, ...), use Middleware Real User Monitoring." -ForegroundColor Yellow
     }
 }
@@ -789,10 +797,13 @@ try {
     Write-Host "Archive contains OpenTelemetry $zipVersion" -ForegroundColor Cyan
 
     $baseline = Get-ReleaseBaseline $zipVersion
+    $useHint = if ($recommended) { " Use $recommended ($($ReleaseUrlTemplate -f $recommended))." } else { " No release fits every application: see the check above." }
     if (-not $baseline) {
-        if (-not $SkipCompatibilityCheck) { throw "$zipVersion is older than $OldestOtelVersion, which this script supports. Use $recommended." }
-    } elseif ($baseline.Newer -and -not $SkipCompatibilityCheck) {
-        throw "$zipVersion is newer than $NewestOtelVersion, the newest release this script knows the assembly requirements of. Use $recommended ($($ReleaseUrlTemplate -f $recommended)), or re-run with -SkipCompatibilityCheck."
+        if (-not $SkipCompatibilityCheck) { throw "$zipVersion is older than $OldestOtelVersion, which this script supports.$useHint" }
+    } elseif ($baseline.Newer -and $hasNetFxApps -and -not $SkipCompatibilityCheck) {
+        # Only .NET Framework apps depend on the assembly baseline; for ASP.NET
+        # Core apps the archive check below decides.
+        throw "$zipVersion is newer than $NewestOtelVersion, the newest release this script knows the assembly requirements of.$useHint Or re-run with -SkipCompatibilityCheck."
     } elseif ($ceiling -and $baseline.Baseline.Major -gt $ceiling.Major) {
         $msg = "$zipVersion needs the shared assemblies at $($baseline.Baseline), but the apps bind $ceiling. Instrumenting would break them with HTTP 500 at startup."
         if ($SkipCompatibilityCheck) {
@@ -905,8 +916,13 @@ try {
         if ($ApiKey) { $baseEnvs["OTEL_EXPORTER_OTLP_HEADERS"] = "Authorization=$ApiKey" }
 
         Write-Step "CONFIGURING APP POOLS"
+        $configuredPools = @()
         foreach ($pool in $SelectedAppPools) {
             $kinds = $PoolKinds[$pool]
+            if ($kinds.Unsupported -and -not $kinds.NetCore -and -not $kinds.NetFx) {
+                Write-Host "`nApp Pool: $pool skipped: it hosts only ASP.NET Core apps on .NET older than 6, which cannot be instrumented." -ForegroundColor Yellow
+                continue
+            }
             # A pool whose apps could not be classified gets the .NET Framework
             # variables, as before; ASP.NET Core apps get theirs in addition.
             $useNetFx = $kinds.NetFx -or -not $kinds.NetCore
@@ -919,6 +935,7 @@ try {
             if ($useNetFx) { foreach ($k in $netFxEnvs.Keys) { $envs[$k] = $netFxEnvs[$k] } }
             if ($kinds.NetCore) { foreach ($k in $netCoreEnvs.Keys) { $envs[$k] = $netCoreEnvs[$k] } }
             Set-PoolVars $pool $PoolVarNames $envs
+            $configuredPools += $pool
         }
 
         # Pools instrumented by an earlier run keep their settings, but must
@@ -969,7 +986,7 @@ try {
 }
 
 Write-Step "DONE"
-Write-Host "OpenTelemetry $zipVersion installed in $InstallDir and enabled for: $($SelectedAppPools -join ', ')" -ForegroundColor Green
+Write-Host "OpenTelemetry $zipVersion installed in $InstallDir and enabled for: $($configuredPools -join ', ')" -ForegroundColor Green
 Write-Host @"
 
 Next:
