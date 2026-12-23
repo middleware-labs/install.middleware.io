@@ -1,4 +1,3 @@
-#Requires -PSEdition Desktop
 #Requires -RunAsAdministrator
 
 <#
@@ -15,11 +14,22 @@
     Run with -DetectOnly first (no zip needed): it inspects the chosen App Pools
     and prints which <VERSION> to download.
 
+    Covers both kinds of IIS application, and pools that mix them:
+      - ASP.NET on .NET Framework: COR_* profiler variables on the App Pool.
+      - ASP.NET Core / .NET 6+ (in-process and out-of-process hosting):
+        CORECLR_* profiler variables and DOTNET_STARTUP_HOOKS on the App Pool.
+    The kind of each application is read from its folder (web.config, the
+    *.runtimeconfig.json of an ASP.NET Core app), not from the App Pool's .NET CLR
+    version, which is often left at v4.0 for ASP.NET Core apps. Folders with no
+    .NET code (static sites) are reported: use Real User Monitoring for those.
+
     The script does what Install-OpenTelemetryCore from the OpenTelemetry
     PowerShell module does (extract, register the .NET Framework assemblies in the
     GAC, set OTEL_DOTNET_AUTO_INSTALL_DIR), so OpenTelemetry.DotNet.Auto.psm1 is
     not needed, then sets the instrumentation variables on each App Pool the same
     way as iis-full-instrumentation-naming.ps1.
+
+    Runs on Windows PowerShell 4.0 and later (Windows Server 2012 R2 and later).
 
 .EXAMPLE
     # 1. Dry run: what would be instrumented, and which OTel version to download
@@ -29,6 +39,10 @@
     # 2. Install and instrument (unattended)
     .\iis-offline-instrumentation.ps1 -ZipPath C:\otel-offline\opentelemetry-dotnet-instrumentation-windows.zip `
         -OtlpEndpoint "http://collector-host:9320" -ApiKey "<MW_API_KEY>" -AppPools "MyPool"
+
+.EXAMPLE
+    # Several pools: comma-separated in one string, or as a list
+    .\iis-offline-instrumentation.ps1 -OtlpEndpoint "http://localhost:9320" -AppPools "PoolA,PoolB"
 
 .EXAMPLE
     # Remove everything again
@@ -45,14 +59,17 @@ param(
     # Middleware ingestion API key. Optional when exporting through a mw-agent.
     [string]$ApiKey = $env:OTEL_EXPORTER_OTLP_API_KEY,
 
-    # App Pool name(s) to (un)instrument, or "all". Omit to choose interactively.
+    # App Pool name(s) to (un)instrument: "PoolA,PoolB", "PoolA","PoolB", or "all".
+    # Omit to choose interactively.
     [string[]]$AppPools,
 
-    # Read-only: report pools, assembly bindings and which OTel version to use.
+    # Read-only: report pools, the kind and .NET version of each application,
+    # assembly bindings, and which OTel version to use.
     [switch]$DetectOnly,
 
     # Instrument even if the zip's OTel version needs newer Microsoft.Extensions.*
-    # assemblies than the applications bind. Can break the sites with HTTP 500.
+    # assemblies than the applications bind (can break the sites with HTTP 500),
+    # or does not support an ASP.NET Core app's .NET version (no traces from it).
     [switch]$SkipCompatibilityCheck,
 
     # Remove the instrumentation from the chosen App Pools and uninstall OTel.
@@ -66,7 +83,13 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$nonInteractive = $AppPools -and @($AppPools).Count -gt 0
+# #Requires -PSEdition is not understood by PowerShell 4.0, so check here.
+if ($PSVersionTable.PSEdition -eq "Core") {
+    throw "Run this script in Windows PowerShell (powershell.exe), not PowerShell 7 (pwsh.exe): it needs the .NET Framework GAC APIs."
+}
+# "PoolA,PoolB" (one string) and "PoolA","PoolB" (a list) both mean two pools.
+$AppPools = @($AppPools | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$nonInteractive = $AppPools.Count -gt 0
 $AppCmd = "$env:SystemRoot\System32\inetsrv\appcmd.exe"
 $ReleaseUrlTemplate = "https://github.com/open-telemetry/opentelemetry-dotnet-instrumentation/releases/download/{0}/opentelemetry-dotnet-instrumentation-windows.zip"
 $OtelLogDir = "C:\otel-logs"
@@ -78,6 +101,10 @@ $OtelLogDir = "C:\otel-logs"
 # to. An app that binds these lower than the release needs fails at startup.
 # -----------------------------------------------------------------------------
 $OtelReleaseBaselines = [ordered]@{
+    "v1.20.0" = "11.0.0.0"
+    "v1.19.1" = "10.0.0.14"
+    "v1.19.0" = "10.0.0.14"
+    "v1.18.0" = "10.0.0.14"
     "v1.17.0" = "10.0.0.12"
     "v1.16.0" = "10.0.0.9"
     "v1.15.0" = "10.0.0.7"
@@ -90,6 +117,26 @@ $OtelReleaseBaselines = [ordered]@{
 }
 $NewestOtelVersion = @($OtelReleaseBaselines.Keys)[0]
 $OldestOtelVersion = @($OtelReleaseBaselines.Keys)[-1]
+
+# .NET (Core) major versions each release instruments, read from the release
+# archives (net\netX.0, store\x64\netX.0, AdditionalDeps). An ASP.NET Core app
+# whose runtime is not listed is not instrumented: the profiler attaches but no
+# traces are produced. v1.20.0 dropped .NET 8 and 9; v1.10.0 dropped .NET 6 and 7.
+$OtelReleaseNetCore = @{
+    "v1.20.0" = @(10, 11)
+    "v1.19.1" = @(8, 9, 10)
+    "v1.19.0" = @(8, 9, 10)
+    "v1.18.0" = @(8, 9, 10)
+    "v1.17.0" = @(8, 9, 10)
+    "v1.16.0" = @(8, 9, 10)
+    "v1.15.0" = @(8, 9, 10)
+    "v1.14.1" = @(8, 9, 10)
+    "v1.13.0" = @(8, 9, 10)
+    "v1.12.0" = @(8, 9)
+    "v1.11.0" = @(8, 9)
+    "v1.10.0" = @(8, 9)
+    "v1.9.0"  = @(6, 7, 8)
+}
 
 $TrackedAssemblies = @(
     "Microsoft.Extensions.Configuration",
@@ -134,7 +181,9 @@ $PoolVarNames = @(
     "OTEL_LOGS_EXPORTER", "OTEL_DOTNET_AUTO_TRACES_ENABLED", "OTEL_DOTNET_AUTO_METRICS_ENABLED",
     "OTEL_DOTNET_AUTO_LOGS_ENABLED", "OTEL_DOTNET_AUTO_HOST_RESOURCE_DETECTOR_ENABLED",
     "OTEL_DOTNET_AUTO_LOG_DIRECTORY", "OTEL_DOTNET_AUTO_LOG_LEVEL", "OTEL_DOTNET_AUTO_INSTRUMENTATION_ENABLED",
-    "OTEL_BSP_SCHEDULE_DELAY", "OTEL_BSP_MAX_EXPORT_BATCH_SIZE"
+    "OTEL_BSP_SCHEDULE_DELAY", "OTEL_BSP_MAX_EXPORT_BATCH_SIZE",
+    # ASP.NET Core with releases before v1.15.0, whose archives ship these folders.
+    "DOTNET_ADDITIONAL_DEPS", "DOTNET_SHARED_STORE"
 ) + $MachineVarsToClear | Sort-Object -Unique
 
 # =============================================================================
@@ -144,7 +193,8 @@ function Write-Step([string]$Text) { Write-Host "`n========== $Text ==========" 
 
 function Get-NetFxRelease {
     try {
-        return [int](Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -Name Release)
+        # Get-ItemPropertyValue needs PowerShell 5.
+        return [int](Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -Name Release).Release
     } catch { return 0 }
 }
 
@@ -250,11 +300,109 @@ function Get-AppAssemblyCeiling([string]$Path) {
     return ($found | Sort-Object Version | Select-Object -First 1).Version
 }
 
-# Newest release the applications can take (compared on major version).
-function Select-OtelVersion([version]$Ceiling) {
-    if (-not $Ceiling) { return $NewestOtelVersion }
+# Major version of a .NET (Core) target: net8.0 -> 8, netcoreapp3.1 -> 3.
+function Get-NetCoreMajor([string]$Tfm) {
+    if ($Tfm -match '^net(coreapp)?(\d+)\.\d+$') { return [int]$Matches[2] }
+    return $null
+}
+
+# What an application folder runs:
+#   NetCore - ASP.NET Core: web.config hands requests to the ASP.NET Core Module,
+#             or the folder holds a *.runtimeconfig.json. Tfm/Major from that file.
+#   NetFx   - ASP.NET on .NET Framework: bin folder, Global.asax, App_Code,
+#             .aspx/.asmx/.svc/.ashx/.cshtml pages, or <system.web> in web.config.
+#   None    - no .NET code found: a static site (e.g. an Angular or React build).
+function Get-AppKind([string]$Path) {
+    $result = [pscustomobject]@{ Kind = "None"; Tfm = $null; Major = $null; Hosting = $null; SelfContained = $false }
+    $xml = $null
+    $webConfig = Join-Path $Path "web.config"
+    if (Test-Path -LiteralPath $webConfig) {
+        try { $xml = [xml](Get-Content -LiteralPath $webConfig -Raw) } catch { }   # reported by Get-AppAssemblyCeiling
+    }
+    $ancm = $null
+    if ($xml) { $ancm = $xml.SelectSingleNode("//system.webServer/aspNetCore") }
+
+    $runtimeConfig = $null
+    if ($ancm) {
+        # processPath is "dotnet" with the app's dll in arguments, or the app's own .exe.
+        $entry = $null
+        if ($ancm.GetAttribute("arguments") -match '([^\\/"\s]+)\.dll') { $entry = $Matches[1] }
+        elseif ($ancm.GetAttribute("processPath") -match '([^\\/"]+)\.exe$') { $entry = $Matches[1] }
+        if ($entry -and $entry -ne "dotnet") {
+            $candidate = Join-Path $Path "$entry.runtimeconfig.json"
+            if (Test-Path -LiteralPath $candidate) { $runtimeConfig = $candidate }
+        }
+    }
+    if (-not $runtimeConfig) {
+        $found = @(Get-ChildItem -LiteralPath $Path -Filter *.runtimeconfig.json -ErrorAction SilentlyContinue |
+            Where-Object { -not $_.PSIsContainer })
+        if ($found.Count -gt 0) { $runtimeConfig = $found[0].FullName }
+    }
+
+    if ($ancm -or $runtimeConfig) {
+        $result.Kind = "NetCore"
+        if ($ancm) {
+            $hosting = $ancm.GetAttribute("hostingModel")
+            # The ASP.NET Core Module's default is out-of-process.
+            $result.Hosting = if ($hosting) { $hosting.ToLower() } else { "outofprocess" }
+        }
+        if ($runtimeConfig) {
+            try {
+                $options = (Get-Content -LiteralPath $runtimeConfig -Raw | ConvertFrom-Json).runtimeOptions
+                $result.Tfm = $options.tfm
+                if ($options.includedFrameworks) { $result.SelfContained = $true }
+                $core = @(@($options.framework) + @($options.frameworks) + @($options.includedFrameworks) |
+                    Where-Object { $_ -and $_.name -eq "Microsoft.NETCore.App" })
+                if (-not $result.Tfm -and $core.Count -gt 0) {
+                    $v = [version]($core[0].version -replace '-.*$', '')
+                    $result.Tfm = if ($v.Major -ge 5) { "net$($v.Major).0" } else { "netcoreapp$($v.Major).$($v.Minor)" }
+                }
+            } catch {
+                Write-Host "    Could not read ${runtimeConfig}: $($_.Exception.Message)" -ForegroundColor Yellow
+            }
+        }
+        $result.Major = Get-NetCoreMajor $result.Tfm
+        return $result
+    }
+
+    $hasNetFx = (Test-Path -LiteralPath (Join-Path $Path "bin")) -or
+                (Test-Path -LiteralPath (Join-Path $Path "App_Code")) -or
+                (Test-Path -LiteralPath (Join-Path $Path "Global.asax"))
+    if (-not $hasNetFx) {
+        $pages = @(Get-ChildItem -Path (Join-Path $Path "*") -Include *.aspx, *.asmx, *.svc, *.ashx, *.cshtml, *.vbhtml -ErrorAction SilentlyContinue)
+        $hasNetFx = $pages.Count -gt 0
+    }
+    if (-not $hasNetFx -and $xml) {
+        $hasNetFx = [bool]$xml.SelectSingleNode("/configuration/system.web/compilation | /configuration/system.web/httpRuntime")
+    }
+    if ($hasNetFx) { $result.Kind = "NetFx" }
+    return $result
+}
+
+# .NET (Core) major versions an extracted release instruments.
+function Get-ArchiveNetCoreMajors([string]$Dir) {
+    $majors = @()
+    foreach ($folder in @((Join-Path $Dir "net"), (Join-Path $Dir "store\x64"))) {
+        foreach ($sub in @(Get-ChildItem -LiteralPath $folder -ErrorAction SilentlyContinue | Where-Object { $_.PSIsContainer })) {
+            $m = Get-NetCoreMajor $sub.Name
+            if ($m) { $majors += $m }
+        }
+    }
+    foreach ($sub in @(Get-ChildItem -LiteralPath (Join-Path $Dir "AdditionalDeps\shared\Microsoft.NETCore.App") -ErrorAction SilentlyContinue)) {
+        if ($sub.Name -match '^(\d+)\.') { $majors += [int]$Matches[1] }
+    }
+    return @($majors | Sort-Object -Unique)
+}
+
+# Newest release that every application can take: no higher Microsoft.Extensions.*
+# major than the .NET Framework apps bind, and support for every ASP.NET Core
+# app's runtime.
+function Select-OtelVersion([version]$Ceiling, [int[]]$NetCoreMajors) {
+    $NetCoreMajors = @($NetCoreMajors | Where-Object { $_ })
     foreach ($release in $OtelReleaseBaselines.Keys) {
-        if (([version]$OtelReleaseBaselines[$release]).Major -le $Ceiling.Major) { return $release }
+        if ($Ceiling -and ([version]$OtelReleaseBaselines[$release]).Major -gt $Ceiling.Major) { continue }
+        $unsupported = @($NetCoreMajors | Where-Object { $OtelReleaseNetCore[$release] -notcontains $_ })
+        if ($unsupported.Count -eq 0) { return $release }
     }
     return $null
 }
@@ -266,7 +414,10 @@ function Get-ReleaseBaseline([string]$Release) {
     $v = [version]($Release.TrimStart('v'))
     foreach ($known in $OtelReleaseBaselines.Keys) {
         if ([version]($known.TrimStart('v')) -le $v) {
-            return [pscustomobject]@{ Baseline = [version]$OtelReleaseBaselines[$known]; From = $known; Exact = ($known -eq $Release) }
+            # A release newer than the table may need a higher major version
+            # (v1.20.0 moved from 10.x to 11.x), so its requirement is unknown.
+            $newer = $v -gt [version]($NewestOtelVersion.TrimStart('v'))
+            return [pscustomobject]@{ Baseline = [version]$OtelReleaseBaselines[$known]; From = $known; Exact = ($known -eq $Release); Newer = $newer }
         }
     }
     return $null
@@ -453,10 +604,12 @@ if (-not (Test-Path $AppCmd)) { throw "IIS (appcmd.exe) not found at $AppCmd." }
 
 $release = Get-NetFxRelease
 $fxFolder = Get-NetFxGacFolder $release
-if (-not $fxFolder) {
-    throw ".NET Framework 4.6.2 or newer is required (registry Release=$release). Install .NET Framework 4.8 first."
+if ($fxFolder) {
+    Write-Host ".NET Framework: Release $release (GAC set: $fxFolder)" -ForegroundColor Green
+} else {
+    # Only .NET Framework apps need it; checked once the applications are known.
+    Write-Host ".NET Framework: Release $release, older than 4.6.2 (needed for .NET Framework apps only)" -ForegroundColor Yellow
 }
-Write-Host ".NET Framework: Release $release (GAC set: $fxFolder)" -ForegroundColor Green
 Write-Host "PowerShell:     $($PSVersionTable.PSVersion)"
 
 $allPools = @((& $AppCmd list apppool /text:name) -split "\r?\n" | Where-Object { $_ -ne "" })
@@ -513,23 +666,61 @@ if ($otherInstrumented.Count -gt 0) {
 }
 $ceiling = $null
 $pathsInspected = 0
+$netCoreMajors = @()
+# Pool -> which kinds of application it hosts; decides the variables it gets.
+$PoolKinds = @{}
 $script:configParseFailures = @()
 foreach ($pool in @($SelectedAppPools) + $otherInstrumented) {
     $info = Get-AppPoolInfo $pool
+    # Unsupported: ASP.NET Core apps on .NET older than 6, which are left alone.
+    $kinds = [pscustomobject]@{ NetFx = $false; NetCore = $false; Unsupported = $false; Paths = 0 }
+    $PoolKinds[$pool] = $kinds
     $runtimeLabel = if ($info.Runtime) { $info.Runtime } else { "No Managed Code" }
     Write-Host ("  {0}: runtime={1}, pipeline={2}, 32-bit={3}" -f $pool, $runtimeLabel, $info.Pipeline, $info.Is32Bit)
-    if ($info.Runtime -and $info.Pipeline -eq "Classic") {
+    foreach ($path in (Get-AppPoolPhysicalPaths $pool)) {
+        $pathsInspected++
+        $kinds.Paths++
+        $app = Get-AppKind $path
+        if ($app.Kind -eq "NetCore") {
+            $target = if ($app.Tfm) { $app.Tfm } else { "target unknown" }
+            $hosting = if ($app.Hosting) { ", $($app.Hosting)" } else { "" }
+            Write-Host "    $path  [ASP.NET Core, $target$hosting]"
+            if (-not $app.Major) {
+                $kinds.NetCore = $true
+                Write-Host "      No *.runtimeconfig.json found, so its .NET version is unknown. Make sure the release you install supports it." -ForegroundColor Yellow
+            } elseif ($app.Major -lt 6) {
+                # Left out of the release choice, so it does not block the other
+                # apps; its pool gets no ASP.NET Core variables (the startup hook
+                # is built for .NET 6+ and could stop the app from starting).
+                $kinds.Unsupported = $true
+                Write-Host "      $($app.Tfm) is not supported by the OpenTelemetry releases this script installs (.NET 6 or newer). It will not be instrumented." -ForegroundColor Red
+            } else {
+                $kinds.NetCore = $true
+                $netCoreMajors += $app.Major
+            }
+        } elseif ($app.Kind -eq "NetFx") {
+            $kinds.NetFx = $true
+            Write-Host "    $path  [ASP.NET, .NET Framework]"
+            if (-not $info.Runtime) {
+                Write-Host "      The pool is set to No Managed Code, so .NET Framework code does not run in it." -ForegroundColor Yellow
+            }
+            $appCeiling = Get-AppAssemblyCeiling $path
+            if ($appCeiling -and (-not $ceiling -or $appCeiling -lt $ceiling)) { $ceiling = $appCeiling }
+        } else {
+            Write-Host "    $path  [no .NET code found]"
+        }
+    }
+    if ($info.Runtime -and $info.Pipeline -eq "Classic" -and $kinds.NetFx) {
         Write-Host "    Classic pipeline: incoming request spans are NOT captured (outgoing HTTP/SQL still are). Switch to Integrated for full coverage." -ForegroundColor Yellow
     }
-    if (-not $info.Runtime) {
-        Write-Host "    .NET (Core) pool: binding redirects do not apply; skipped." -ForegroundColor DarkGray
-        continue
+    if ($kinds.NetCore -and -not $kinds.NetFx -and $info.Runtime) {
+        Write-Host "    The pool loads .NET Framework ($($info.Runtime)) but hosts ASP.NET Core only: No Managed Code is the usual setting. Instrumentation works either way." -ForegroundColor DarkGray
     }
-    foreach ($path in (Get-AppPoolPhysicalPaths $pool)) {
-        Write-Host "    $path"
-        $pathsInspected++
-        $appCeiling = Get-AppAssemblyCeiling $path
-        if ($appCeiling -and (-not $ceiling -or $appCeiling -lt $ceiling)) { $ceiling = $appCeiling }
+    if ($kinds.Unsupported -and $kinds.NetCore) {
+        Write-Host "    The pool also hosts supported ASP.NET Core apps, so the whole pool gets the ASP.NET Core variables: the unsupported app gets them too, in w3wp if it is in-process or in its own process if it is out-of-process. Move that app to its own App Pool." -ForegroundColor Yellow
+    }
+    if ($kinds.Paths -gt 0 -and -not $kinds.NetCore -and -not $kinds.NetFx -and -not $kinds.Unsupported) {
+        Write-Host "    No .NET application found: a static site has no server code to trace. For a browser app (Angular, React, ...), use Middleware Real User Monitoring." -ForegroundColor Yellow
     }
 }
 
@@ -537,18 +728,45 @@ if ($script:configParseFailures.Count -gt 0 -and -not $SkipCompatibilityCheck) {
     throw "Could not parse: $($script:configParseFailures -join ', '). Fix the file(s) or re-run with -SkipCompatibilityCheck."
 }
 
-$recommended = Select-OtelVersion $ceiling
+$hasNetFxApps = @($PoolKinds.Values | Where-Object { $_.NetFx }).Count -gt 0
+$hasNetCoreApps = @($PoolKinds.Values | Where-Object { $_.NetCore }).Count -gt 0
+$netCoreMajors = @($netCoreMajors | Sort-Object -Unique)
+$recommended = Select-OtelVersion $ceiling $netCoreMajors
 if ($pathsInspected -eq 0) {
     Write-Host "`nNo application folders resolved, so nothing could be checked." -ForegroundColor Yellow
 }
-if ($ceiling) { Write-Host "`nLowest bound version of the shared assemblies: $ceiling" -ForegroundColor Cyan }
+if ($ceiling) { Write-Host "`nLowest bound version of the shared assemblies (.NET Framework apps): $ceiling" -ForegroundColor Cyan }
+if ($netCoreMajors.Count -gt 0) {
+    Write-Host "ASP.NET Core runtimes: $(($netCoreMajors | ForEach-Object { ".NET $_" }) -join ', ')" -ForegroundColor Cyan
+}
 
 if ($recommended) {
     Write-Host "Recommended OpenTelemetry release: $recommended" -ForegroundColor Green
     Write-Host "  Download: $($ReleaseUrlTemplate -f $recommended)"
 } else {
-    Write-Host "No OpenTelemetry release in $OldestOtelVersion..$NewestOtelVersion is compatible (apps bind $ceiling)." -ForegroundColor Red
-    Write-Host "Raise the binding redirects in web.config, or use -SkipCompatibilityCheck at your own risk." -ForegroundColor Red
+    $reasons = @()
+    if ($ceiling) { $reasons += ".NET Framework apps bind the shared assemblies at $ceiling" }
+    if ($netCoreMajors.Count -gt 0) { $reasons += "ASP.NET Core apps run on $(($netCoreMajors | ForEach-Object { ".NET $_" }) -join ', ')" }
+    Write-Host "No OpenTelemetry release in $OldestOtelVersion..$NewestOtelVersion fits every application ($($reasons -join '; '))." -ForegroundColor Red
+    Write-Host "One release serves the whole server. Instrument these pools separately on servers that need different releases, raise the binding redirects in web.config, or use -SkipCompatibilityCheck at your own risk." -ForegroundColor Red
+}
+
+if ($hasNetFxApps -and -not $fxFolder) {
+    $msg = ".NET Framework 4.6.2 or newer is required for the .NET Framework apps (registry Release=$release). Install .NET Framework 4.8 first."
+    if ($DetectOnly) { Write-Host $msg -ForegroundColor Red } else { throw $msg }
+}
+
+# Pools that get variables. One hosting only ASP.NET Core apps on .NET older
+# than 6 is skipped; if that leaves none, stop before IIS is touched.
+$poolsToConfigure = @($SelectedAppPools | Where-Object {
+    $k = $PoolKinds[$_]; -not ($k.Unsupported -and -not $k.NetCore -and -not $k.NetFx) })
+$skippedPools = @($SelectedAppPools | Where-Object { $poolsToConfigure -notcontains $_ })
+if ($skippedPools.Count -gt 0) {
+    Write-Host "Not instrumented (only ASP.NET Core apps on .NET older than 6): $($skippedPools -join ', ')" -ForegroundColor Yellow
+}
+if ($poolsToConfigure.Count -eq 0) {
+    $msg = "None of the selected App Pools can be instrumented: they host only ASP.NET Core apps on .NET older than 6."
+    if ($DetectOnly) { Write-Host $msg -ForegroundColor Red } else { throw $msg }
 }
 
 Write-IisServiceEnvWarning
@@ -575,7 +793,9 @@ Write-Host "SHA256:  $((Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Ha
 $staging = Join-Path $env:TEMP ("otel-dotnet-auto-" + [guid]::NewGuid().ToString("N"))
 try {
     Write-Host "Extracting to a staging folder..."
-    Expand-Archive -LiteralPath $ZipPath -DestinationPath $staging -Force
+    # Expand-Archive needs PowerShell 5; ZipFile works from .NET Framework 4.5.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $staging)
 
     foreach ($required in "netfx\OpenTelemetry.AutoInstrumentation.dll",
                           "win-x64\OpenTelemetry.AutoInstrumentation.Native.dll",
@@ -590,18 +810,43 @@ try {
     Write-Host "Archive contains OpenTelemetry $zipVersion" -ForegroundColor Cyan
 
     $baseline = Get-ReleaseBaseline $zipVersion
+    $useHint = if ($recommended) { " Use $recommended ($($ReleaseUrlTemplate -f $recommended))." } else { " No release fits every application: see the check above." }
     if (-not $baseline) {
-        if (-not $SkipCompatibilityCheck) { throw "$zipVersion is older than $OldestOtelVersion, which this script supports. Use $recommended." }
+        if (-not $SkipCompatibilityCheck) { throw "$zipVersion is older than $OldestOtelVersion, which this script supports.$useHint" }
+    } elseif ($baseline.Newer -and $hasNetFxApps -and -not $SkipCompatibilityCheck) {
+        # Only .NET Framework apps depend on the assembly baseline; for ASP.NET
+        # Core apps the archive check below decides.
+        throw "$zipVersion is newer than $NewestOtelVersion, the newest release this script knows the assembly requirements of.$useHint Or re-run with -SkipCompatibilityCheck."
     } elseif ($ceiling -and $baseline.Baseline.Major -gt $ceiling.Major) {
         $msg = "$zipVersion needs the shared assemblies at $($baseline.Baseline), but the apps bind $ceiling. Instrumenting would break them with HTTP 500 at startup."
         if ($SkipCompatibilityCheck) {
             Write-Host "WARNING: $msg (continuing: -SkipCompatibilityCheck)" -ForegroundColor Red
         } else {
-            throw "$msg Download $recommended instead: $($ReleaseUrlTemplate -f $recommended)"
+            throw "$msg$useHint"
         }
     } else {
         if (-not $baseline.Exact) { Write-Host "  (No exact baseline for $zipVersion; compared using $($baseline.From).)" -ForegroundColor DarkGray }
-        Write-Host "Compatible with the applications checked above." -ForegroundColor Green
+        if ($hasNetFxApps) { Write-Host "Compatible with the .NET Framework applications checked above." -ForegroundColor Green }
+    }
+
+    # ASP.NET Core apps: the release must ship their runtime (net\net8.0, ...).
+    # Read from the archive itself, so it holds for releases newer than the table.
+    if ($hasNetCoreApps) {
+        $archiveMajors = @(Get-ArchiveNetCoreMajors $staging)
+        $missing = @($netCoreMajors | Where-Object { $archiveMajors -notcontains $_ })
+        if (-not (Test-Path (Join-Path $staging "net\OpenTelemetry.AutoInstrumentation.StartupHook.dll"))) {
+            throw "The archive has no net\OpenTelemetry.AutoInstrumentation.StartupHook.dll, which ASP.NET Core apps need."
+        }
+        if ($missing.Count -gt 0) {
+            $msg = "$zipVersion instruments $(($archiveMajors | ForEach-Object { ".NET $_" }) -join ', ') only, but ASP.NET Core apps here run on $(($missing | ForEach-Object { ".NET $_" }) -join ', '). Those apps would send no traces."
+            if ($SkipCompatibilityCheck) {
+                Write-Host "WARNING: $msg (continuing: -SkipCompatibilityCheck)" -ForegroundColor Red
+            } else {
+                throw "$msg$useHint"
+            }
+        } else {
+            Write-Host "Supports the ASP.NET Core runtimes checked above ($(($archiveMajors | ForEach-Object { ".NET $_" }) -join ', '))." -ForegroundColor Green
+        }
     }
 
     # =========================================================================
@@ -624,11 +869,44 @@ try {
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
         Copy-Item -Path (Join-Path $staging "*") -Destination $InstallDir -Recurse -Force
         [Environment]::SetEnvironmentVariable("OTEL_DOTNET_AUTO_INSTALL_DIR", $InstallDir, "Machine")
-        Register-OtelInGac $InstallDir
-        if (-not (Test-OtelInGac)) {
-            throw "OpenTelemetry.AutoInstrumentation did not appear in the GAC. Check the Application event log."
+        if ($fxFolder) {
+            Register-OtelInGac $InstallDir
+            if (-not (Test-OtelInGac)) {
+                throw "OpenTelemetry.AutoInstrumentation did not appear in the GAC. Check the Application event log."
+            }
+        } else {
+            Write-Host "Skipping the GAC: .NET Framework 4.6.2+ is not installed, and only ASP.NET Core apps are instrumented." -ForegroundColor Yellow
         }
         New-Item -ItemType Directory -Force -Path $OtelLogDir | Out-Null
+
+        $nativeX64 = Join-Path $InstallDir "win-x64\OpenTelemetry.AutoInstrumentation.Native.dll"
+        $nativeX86 = Join-Path $InstallDir "win-x86\OpenTelemetry.AutoInstrumentation.Native.dll"
+
+        # .NET Framework apps: the CLR reads COR_*.
+        $netFxEnvs = [ordered]@{
+            "COR_ENABLE_PROFILING" = "1"
+            "COR_PROFILER"         = $OtelProfilerClsid
+            "COR_PROFILER_PATH"    = $nativeX64
+            "COR_PROFILER_PATH_32" = $nativeX86
+            "COR_PROFILER_PATH_64" = $nativeX64
+        }
+        # ASP.NET Core apps: CoreCLR reads CORECLR_* and DOTNET_STARTUP_HOOKS, and
+        # ignores COR_*. In-process apps run in w3wp, which gets the pool's
+        # variables; out-of-process apps (dotnet.exe / the app's .exe) inherit them.
+        $netCoreEnvs = [ordered]@{
+            "CORECLR_ENABLE_PROFILING" = "1"
+            "CORECLR_PROFILER"         = $OtelProfilerClsid
+            "CORECLR_PROFILER_PATH_32" = $nativeX86
+            "CORECLR_PROFILER_PATH_64" = $nativeX64
+            "DOTNET_STARTUP_HOOKS"     = (Join-Path $InstallDir "net\OpenTelemetry.AutoInstrumentation.StartupHook.dll")
+        }
+        # Releases before v1.15.0 resolve their dependencies through these folders.
+        $additionalDeps = Join-Path $InstallDir "AdditionalDeps"
+        $sharedStore = Join-Path $InstallDir "store"
+        if ((Test-Path $additionalDeps) -and (Test-Path $sharedStore)) {
+            $netCoreEnvs["DOTNET_ADDITIONAL_DEPS"] = $additionalDeps
+            $netCoreEnvs["DOTNET_SHARED_STORE"] = $sharedStore
+        }
 
         $baseEnvs = [ordered]@{
             "OTEL_EXPORTER_OTLP_ENDPOINT"                     = $OtlpEndpoint
@@ -643,11 +921,6 @@ try {
             "OTEL_DOTNET_AUTO_LOGS_ENABLED"                   = "true"
             # Let mw-agent supply host.name (NetBIOS name would not match the agent).
             "OTEL_DOTNET_AUTO_HOST_RESOURCE_DETECTOR_ENABLED" = "false"
-            "COR_ENABLE_PROFILING"                            = "1"
-            "COR_PROFILER"                                    = "{918728DD-259F-4A6A-AC2B-B85E1B658318}"
-            "COR_PROFILER_PATH"                               = (Join-Path $InstallDir "win-x64\OpenTelemetry.AutoInstrumentation.Native.dll")
-            "COR_PROFILER_PATH_32"                            = (Join-Path $InstallDir "win-x86\OpenTelemetry.AutoInstrumentation.Native.dll")
-            "COR_PROFILER_PATH_64"                            = (Join-Path $InstallDir "win-x64\OpenTelemetry.AutoInstrumentation.Native.dll")
             "OTEL_DOTNET_AUTO_LOG_DIRECTORY"                  = $OtelLogDir
             "OTEL_DOTNET_AUTO_LOG_LEVEL"                      = $LogLevel
             "OTEL_DOTNET_AUTO_INSTRUMENTATION_ENABLED"        = "true"
@@ -655,35 +928,62 @@ try {
         if ($ApiKey) { $baseEnvs["OTEL_EXPORTER_OTLP_HEADERS"] = "Authorization=$ApiKey" }
 
         Write-Step "CONFIGURING APP POOLS"
-        foreach ($pool in $SelectedAppPools) {
-            Write-Host "`nApp Pool: $pool" -ForegroundColor Cyan
+        $configuredPools = @()
+        foreach ($pool in $poolsToConfigure) {
+            $kinds = $PoolKinds[$pool]
+            # A pool whose apps could not be classified gets the .NET Framework
+            # variables, as before; ASP.NET Core apps get theirs in addition.
+            $useNetFx = $kinds.NetFx -or -not $kinds.NetCore
+            $labels = @()
+            if ($useNetFx) { $labels += ".NET Framework" }
+            if ($kinds.NetCore) { $labels += "ASP.NET Core" }
+            Write-Host "`nApp Pool: $pool ($($labels -join ' + '))" -ForegroundColor Cyan
             $envs = [ordered]@{ "OTEL_SERVICE_NAME" = $pool }
             foreach ($k in $baseEnvs.Keys) { $envs[$k] = $baseEnvs[$k] }
+            if ($useNetFx) { foreach ($k in $netFxEnvs.Keys) { $envs[$k] = $netFxEnvs[$k] } }
+            if ($kinds.NetCore) { foreach ($k in $netCoreEnvs.Keys) { $envs[$k] = $netCoreEnvs[$k] } }
             Set-PoolVars $pool $PoolVarNames $envs
+            $configuredPools += $pool
         }
 
         # Pools instrumented by an earlier run keep their settings, but must
-        # point at this install folder if it moved.
-        # CORECLR_* is not set by this script, but a pool configured by hand may use it.
+        # point at this install folder if it moved, and drop the ASP.NET Core
+        # dependency folders when the new release has none.
         $pathVars = [ordered]@{
-            "OTEL_DOTNET_AUTO_INSTALL_DIR" = $baseEnvs["OTEL_DOTNET_AUTO_INSTALL_DIR"]
-            "OTEL_DOTNET_AUTO_HOME"        = $baseEnvs["OTEL_DOTNET_AUTO_HOME"]
-            "COR_PROFILER_PATH"            = $baseEnvs["COR_PROFILER_PATH"]
-            "COR_PROFILER_PATH_32"         = $baseEnvs["COR_PROFILER_PATH_32"]
-            "COR_PROFILER_PATH_64"         = $baseEnvs["COR_PROFILER_PATH_64"]
-            "CORECLR_PROFILER_PATH"        = $baseEnvs["COR_PROFILER_PATH"]
-            "CORECLR_PROFILER_PATH_32"     = $baseEnvs["COR_PROFILER_PATH_32"]
-            "CORECLR_PROFILER_PATH_64"     = $baseEnvs["COR_PROFILER_PATH_64"]
+            "OTEL_DOTNET_AUTO_INSTALL_DIR" = $InstallDir
+            "OTEL_DOTNET_AUTO_HOME"        = $InstallDir
+            "COR_PROFILER_PATH"            = $nativeX64
+            "COR_PROFILER_PATH_32"         = $nativeX86
+            "COR_PROFILER_PATH_64"         = $nativeX64
+            "CORECLR_PROFILER_PATH"        = $nativeX64
+            "CORECLR_PROFILER_PATH_32"     = $nativeX86
+            "CORECLR_PROFILER_PATH_64"     = $nativeX64
+            "DOTNET_STARTUP_HOOKS"         = $netCoreEnvs["DOTNET_STARTUP_HOOKS"]
+            "DOTNET_ADDITIONAL_DEPS"       = $netCoreEnvs["DOTNET_ADDITIONAL_DEPS"]
+            "DOTNET_SHARED_STORE"          = $netCoreEnvs["DOTNET_SHARED_STORE"]
         }
         foreach ($pool in $otherInstrumented) {
             $current = Get-AppPoolEnvVars $pool
             $updates = [ordered]@{}
+            $removals = @()
             foreach ($name in $pathVars.Keys) {
-                if ($current.Contains($name) -and $current[$name] -ne $pathVars[$name]) { $updates[$name] = $pathVars[$name] }
+                if (-not $current.Contains($name)) { continue }
+                if (-not $pathVars[$name]) { $removals += $name }
+                elseif ($current[$name] -ne $pathVars[$name]) { $updates[$name] = $pathVars[$name] }
             }
-            if ($updates.Count -gt 0) {
+            # An ASP.NET Core pool moving to a release before v1.15.0 needs the
+            # dependency folders too.
+            if ($current["CORECLR_PROFILER"] -eq $OtelProfilerClsid) {
+                foreach ($name in "DOTNET_ADDITIONAL_DEPS", "DOTNET_SHARED_STORE") {
+                    if ($pathVars[$name] -and -not $current.Contains($name)) { $updates[$name] = $pathVars[$name] }
+                }
+            }
+            if ($updates.Count -gt 0 -or $removals.Count -gt 0) {
                 Write-Host "`nApp Pool: $pool (already instrumented; updating paths to $InstallDir)" -ForegroundColor Cyan
-                Set-PoolVars $pool @($updates.Keys) $updates
+                Set-PoolVars $pool (@($updates.Keys) + $removals) $updates
+            }
+            if ($PoolKinds[$pool].NetCore -and -not $current.Contains("CORECLR_PROFILER")) {
+                Write-Host "  $pool hosts ASP.NET Core apps but has no CORECLR_* variables. Re-run with -AppPools `"$pool`" to instrument them." -ForegroundColor Yellow
             }
         }
     } finally {
@@ -694,15 +994,16 @@ try {
 }
 
 Write-Step "DONE"
-Write-Host "OpenTelemetry $zipVersion installed in $InstallDir and enabled for: $($SelectedAppPools -join ', ')" -ForegroundColor Green
+Write-Host "OpenTelemetry $zipVersion installed in $InstallDir and enabled for: $($configuredPools -join ', ')" -ForegroundColor Green
 Write-Host @"
 
 Next:
   1. Send a few requests to each site (the pool starts on the first request).
-  2. Check $OtelLogDir for errors:
+  2. Check $OtelLogDir. A working app writes a *-Managed-*.log next to its
+     *-Native.log; ASP.NET Core apps also write a *-StartupHook-*.log. Errors:
        Select-String -Path $OtelLogDir\*.log -Pattern 'error|exception|failed' | Select-Object -Last 20
   3. Look for services named after the App Pools in Middleware (APM).
 Rollback:
-  .\iis-offline-instrumentation.ps1 -Uninstall -AppPools $(if ($nonInteractive) { ($AppPools -join ',') } else { '<pool>' })
+  .\iis-offline-instrumentation.ps1 -Uninstall -AppPools "$(if ($nonInteractive) { ($AppPools -join ',') } else { '<pool>' })"
 "@
 exit 0
