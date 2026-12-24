@@ -401,6 +401,39 @@ is_true() {
   esac
 }
 
+# Writes MW_AGENT_FEATURES_CONTINUOUS_PROFILING to the agent config, for new and existing
+# configs. Packages after 2.0.6 also do this in their postinst; 2.0.6 ignores the variable.
+configure_continuous_profiling() {
+  local config_file=/etc/mw-agent/agent-config.yaml
+  local enabled=false
+
+  if is_true "${MW_AGENT_FEATURES_CONTINUOUS_PROFILING}"; then
+    if [ "${MW_REMOTE_MANAGEMENT}" = true ]; then
+      log_warn "Continuous profiling can't be turned on by this script with remote management; it stays off."
+      return
+    fi
+    if version_lt "${MW_VERSION#v}" "2.0.6~"; then
+      log_warn "Continuous profiling needs Middleware Agent 2.0.6 or later; this install uses ${MW_VERSION}. It stays off."
+      return
+    fi
+    # The profiler rejects older kernels, and the agent then collects nothing at all.
+    if version_lt "$(uname -r)" "5.10"; then
+      log_warn "Continuous profiling needs Linux kernel 5.10 or later; this host runs $(uname -r). It stays off."
+      return
+    fi
+    enabled=true
+  fi
+
+  [ -f "$config_file" ] || return 0
+
+  # Replaces an earlier line: the agent can't load a config that has the setting twice.
+  if sudo sed -i -e "\$a agent-features.continuous-profiling: ${enabled}" -e '/^[^#]*continuous-profiling:/d' "$config_file"; then
+    log_ok "Continuous profiling set to ${enabled} in ${config_file}."
+  else
+    log_warn "Could not write the continuous profiling setting to ${config_file}."
+  fi
+}
+
 # Same RHEL detection as OBI's isRHELBased: /etc/os-release, or a RHEL kernel build.
 is_rhel_based() {
   case "$(echo "${ID} ${ID_LIKE}" | tr '[:upper:]' '[:lower:]')" in
@@ -616,6 +649,10 @@ if ! sudo systemctl enable "${MW_AGENT_SERVICE}"; then
   exit 1
 fi
 log_ok "Service enabled to start on boot."
+
+if [ -n "${MW_AGENT_FEATURES_CONTINUOUS_PROFILING}" ]; then
+  configure_continuous_profiling
+fi
 
 if [ "${MW_AUTO_START}" = true ]; then
     log_info "Starting ${MW_AGENT_SERVICE}..."
